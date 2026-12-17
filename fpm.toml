@@ -1,0 +1,19 @@
+name = "fbacktrader"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+author = "fbacktrader contributors"
+description = "Event-driven backtesting of trading strategies in modern Fortran: a translation of backtrader"
+keywords = ["backtesting", "trading", "finance"]
+
+[build]
+auto-executables = false
+auto-tests = true
+auto-examples = true
+
+[library]
+source-dir = "src"
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"

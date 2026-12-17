@@ -1,0 +1,145 @@
+# fbacktrader
+
+**Event-driven backtesting of trading strategies in modern Fortran.** This is a translation of
+[backtrader](https://github.com/mementum/backtrader) 1.9.78 by Daniel Rodriguez (GPL-3.0),
+without plotting and live trading, packaged for the [Fortran Package Manager](https://fpm.fortran-lang.org).
+It is a work in progress (see "Status").
+
+- **Several data feeds at once.** Strategies trade any of them bar by bar. Feeds come from
+  backtrader's CSV format, Yahoo's (with its price adjustments), a generic CSV or arrays.
+- **backtrader's simulated broker:**
+  - **orders:** market, close, limit, stop, stop-limit, trailing stop and trailing
+    stop-limit;
+  - **groups:** one-cancels-other groups and bracket orders;
+  - **validity:** a date, a number of days, or the end of the day;
+  - **fills:** percentage or fixed slippage, and partial fills by bar volume;
+  - **execution timing:** cheat-on-close and cheat-on-open;
+  - **commissions:** percentage or per contract, futures margin and multipliers, interest on
+    positions, and leverage;
+  - **notifications:** order notifications (submitted, accepted, partial, completed, canceled,
+    expired, margin, rejected) and trades.
+- **Strategies** have backtrader's hooks: `init`, `start`, `prenext`, `nextstart`, `next`,
+  `next_open`, `stop`, `notify_order`, `notify_trade`, `notify_cashvalue` and `notify_fund`. They
+  place orders with `buy`, `sell`, `close_position`, `cancel`, `buy_bracket`, `sell_bracket` and
+  `order_target_size`, `_value` and `_percent`. Sizers decide sizes (fixed, reversing, target or
+  percent of cash).
+- **Indicators** are computed as backtrader computes them, exactly (sums with Python's
+  `math.fsum`):
+  - moving averages: SMA, EMA, SMMA, WMA;
+  - RSI, ATR, MACD, Bollinger bands, stochastic, standard deviation, momentum, rate of change;
+  - highest, lowest, crossovers;
+  - and line arithmetic.
+  
+  Any array, for example from [ta-lib-fortran](../ta-lib-fortran), can be an indicator too.
+- **Analyzers:**
+  - TradeAnalyzer;
+  - SharpeRatio and SharpeRatio_A;
+  - DrawDown and TimeDrawDown;
+  - Returns, TimeReturn and AnnualReturn;
+  - SQN, VWR, Calmar and PeriodStats;
+  - Transactions, PositionsValue and GrossLeverage;
+  - LogReturnsRolling;
+  - PyFolio's series.
+
+```
+fpm build
+fpm test
+fpm run --example xsmacross
+```
+
+It has no dependencies.
+
+## Example
+
+```fortran
+type, extends(strategy_t) :: sma_cross            ! in a module
+   integer :: fast = 10, slow = 30, cross = 0
+contains
+   procedure :: init => sma_init
+   procedure :: next => sma_next
+end type
+...
+subroutine sma_init(self)
+   class(sma_cross), intent(inout) :: self
+   type(line_t) :: c
+   c = data_line(self%datas(1), 'close')
+   self%cross = self%add_indicator(bt_crossover(bt_sma(c, self%fast), bt_sma(c, self%slow)))
+end subroutine
+subroutine sma_next(self)
+   class(sma_cross), intent(inout) :: self
+   if (self%ind(self%cross) > 0) then               ! self.cross[0] > 0
+      if (self%position_size() /= 0) call self%close_position()
+      call self%buy()
+   else if (self%ind(self%cross) < 0) then
+      if (self%position_size() /= 0) call self%close_position()
+      call self%sell()
+   end if
+end subroutine
+...
+type(cerebro_t), target :: ce
+call ce%adddata(read_btcsv('data/2006-day-001.txt'))
+call ce%broker%setcommission(commission=0.001_dp)
+call ce%addsizer(fixed_size(stake=10.0_dp))
+call ce%addstrategy(sma_cross())
+call ce%addanalyzer(sharpe_ratio(timeframe=tf_days, annualize=.true.), 'sharpe')
+call ce%run()
+```
+
+## The API
+
+| backtrader | fbacktrader |
+| --- | --- |
+| `self.data.close[0]`, `[-1]` | `self%close()`, `self%close(-1)`; `data=` for other feeds |
+| `self.sma = bt.ind.SMA(period=15)`; `self.sma[0]` | `k = self%add_indicator(bt_sma(c, 15))`; `self%ind(k)` |
+| `o = self.buy(size=, price=, exectype=bt.Order.Limit, valid=, oco=, parent=)` | `call self%buy(size=, price=, exectype=o_limit, valid=, oco=, parent=, order=o)` |
+| `valid=bt.Order.DAY` | `valid_day=.true.` |
+| orders (objects) | orders' refs (integers); `self%order(ref)` gives an order's state |
+| `self.position.size` | `self%position_size(data)` |
+| `cerebro.broker.setcommission(...)` | `ce%broker%setcommission(...)` |
+| `cerebro.addanalyzer(bt.analyzers.X, _name='x')` | `call ce%addanalyzer(x_type(...), 'x')` |
+
+Dates are backtrader's numbers: days since 0001-01-01, plus one (`date2num`, `num2date`).
+
+## Tests
+
+`fpm test` runs 92 checks against backtrader's own results, written by
+`tools/make_reference.py` into `test/reference.txt`. All of them pass. The scenarios:
+
+- an SMA crossover with every analyzer;
+- the same with commissions and slippage, cheat-on-close, futures margin, and interest;
+- cheat-on-open;
+- a strategy that places every order type: limit, stop, stop-limit, trailing stops, close,
+  day orders, cancellation, a one-cancels-other group, buy and sell brackets, and target
+  size, value and percent;
+- monthly rebalancing across three stocks, with positions and transactions;
+- partial fills by volume;
+- margin rejections.
+
+Every order notification, trade, cash and value after each bar matches to rounding error.
+Indicators match exactly.
+
+## Status
+
+Done: the engine on preloaded data (backtrader's default mode), the broker, orders,
+commissions, sizers, the indicators above and the analyzers above.
+
+To come:
+
+- resampling and replay of data to other time frames;
+- timers and trading calendars;
+- signal strategies;
+- optimization over parameter grids;
+- data filters (Heikin-Ashi, Renko, session, filling missing bars);
+- a tearsheet through fquantstats.
+
+Not planned: plotting, live trading and online data sources.
+
+## Differences from backtrader
+
+- Orders are referred to by their refs, and indicators by their numbers.
+- Indicators are arrays computed in full before the run, as backtrader computes them by default.
+- backtrader would stop on a division by zero in an indicator. Here it gives an infinity or NaN.
+
+## License
+
+GPL-3.0-or-later, as backtrader (see `LICENSE`).
