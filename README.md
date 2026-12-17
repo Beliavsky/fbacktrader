@@ -7,6 +7,18 @@ It is a work in progress (see "Status").
 
 - **Several data feeds at once.** Strategies trade any of them bar by bar. Feeds come from
   backtrader's CSV format, Yahoo's (with its price adjustments), a generic CSV or arrays.
+- **Resampling and replay.** Resampling turns bars into larger ones (`resampledata`: minutes to
+  15 minutes or days, days to weeks, months or years). It follows backtrader's choice of when a
+  resampled bar is delivered, including when it is used alongside its source. Replay
+  (`replaydata`) builds the larger bars tick by tick. Strategies and the broker see every tick,
+  and indicators given as functions (`add_indicator_fn`) are rebuilt on each one. Both can use
+  trading calendars with holidays and early closes.
+- **Timers** (`add_timer`): a time of day or the session's start or end, an offset, repeats,
+  week days and month days with carry-over, and cheat timers that fire before the broker.
+- **Signal strategies** (`signal_strategy`): trade on signal lines of backtrader's types (long,
+  short, long-short, exits, inverted and "any" variants), with accumulation and concurrency
+  options.
+- **Optimization** (`optstrategy`): runs a strategy over every combination of parameter values.
 - **backtrader's simulated broker:**
   - **orders:** market, close, limit, stop, stop-limit, trailing stop and trailing
     stop-limit;
@@ -97,12 +109,17 @@ call ce%run()
 | `self.position.size` | `self%position_size(data)` |
 | `cerebro.broker.setcommission(...)` | `ce%broker%setcommission(...)` |
 | `cerebro.addanalyzer(bt.analyzers.X, _name='x')` | `call ce%addanalyzer(x_type(...), 'x')` |
+| `cerebro.resampledata(d, timeframe=bt.TimeFrame.Weeks)` | `call ce%resampledata(d, tf_weeks)` |
+| `cerebro.replaydata(d, timeframe=bt.TimeFrame.Days)` | `call ce%replaydata(d, tf_days)` |
+| an indicator on replayed data | `k = self%add_indicator_fn(builder)`; `builder(strategy, data)` returns its line |
+| `self.add_timer(when=time(10, 30), repeat=timedelta(minutes=30))` | `k = self%add_timer(when=[10, 30], repeat=30.0_dp)`; `notify_timer(timer, when)` |
+| `cerebro.optstrategy(S, fast=[5, 10])` | `call ce%optstrategy(s, [opt_values('fast', [5, 10])], runs)` |
 
 Dates are backtrader's numbers: days since 0001-01-01, plus one (`date2num`, `num2date`).
 
 ## Tests
 
-`fpm test` runs 92 checks against backtrader's own results, written by
+`fpm test` runs 148 checks against backtrader's own results, written by
 `tools/make_reference.py` into `test/reference.txt`. All of them pass. The scenarios:
 
 - an SMA crossover with every analyzer;
@@ -113,24 +130,34 @@ Dates are backtrader's numbers: days since 0001-01-01, plus one (`date2num`, `nu
   size, value and percent;
 - monthly rebalancing across three stocks, with positions and transactions;
 - partial fills by volume;
-- margin rejections.
+- margin rejections;
+- resampling: days to weeks, months and two days, 5 minutes to 15 minutes and to days, and
+  weeks with a holiday calendar;
+- a strategy on daily and weekly bars together;
+- timers of every kind;
+- two signal strategies;
+- an optimization over a parameter grid;
+- replay of days into weeks and of minutes into days, with orders and indicators checked on
+  every tick.
 
 Every order notification, trade, cash and value after each bar matches to rounding error.
 Indicators match exactly.
 
 ## Status
 
-Done: the engine on preloaded data (backtrader's default mode), the broker, orders,
-commissions, sizers, the indicators above and the analyzers above.
+Done:
+
+- the engine, in both of backtrader's modes (preloaded, and bar by bar with resampled or
+  replayed data);
+- the broker, orders, commissions and sizers;
+- the indicators and analyzers above;
+- resampling, replay, timers, trading calendars, signal strategies and optimization.
 
 To come:
 
-- resampling and replay of data to other time frames;
-- timers and trading calendars;
-- signal strategies;
-- optimization over parameter grids;
 - data filters (Heikin-Ashi, Renko, session, filling missing bars);
-- a tearsheet through fquantstats.
+- a tearsheet through fquantstats;
+- more of backtrader's indicators (TA-Lib's are available through ta-lib-fortran).
 
 Not planned: plotting, live trading and online data sources.
 

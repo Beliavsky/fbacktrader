@@ -9,11 +9,36 @@ use bt_lines
 use bt_broker
 implicit none
 private
+public :: timer_t, session_time, session_start, session_end, make_timer
 public :: strategy_t, indicator_ref, sizer_t, fixed_size, fixed_reverser, fixed_size_target, &
    percent_sizer, analyzer_t, timeframe_analyzer_t, analyzer_box, sizer_box, param_t, param, &
    default_set_param, no_exec
 
 integer, parameter :: no_exec = -1        !< no stop or limit order in a bracket
+integer, parameter :: session_time = 0, session_start = 1, session_end = 2
+
+!> a timer (Timer): fires once a day at when (a time of day, or the session's start
+!> or end) plus offset, then every repeat until the end of the session, on the
+!> weekdays (ISO, 1 Monday) and monthdays given, with carry over of missed days if
+!> weekcarry/monthcarry; owner 0 is the engine, else a strategy's id
+type :: timer_t
+   integer :: tid = 0, owner = 0
+   logical :: strats = .false., cheat = .false., weekcarry = .false., monthcarry = .true.
+   integer :: when_kind = session_time
+   integer :: when(4) = [0, 0, 0, 0]              !< hour, minute, second, microsecond
+   integer(int64) :: offset = 0, repeat = 0        !< microseconds
+   integer, allocatable :: weekdays(:), monthdays(:)
+   integer :: tzdata = 1                           !< the data feed of the session
+   logical :: isdata = .false.                     !< the session's end from the data feed
+   integer(int64) :: rstwhen = 0, nexteos = -huge(1_int64), dwhen = 0, lastwhen = 0
+   real(kind=dp) :: dtwhen = 0
+   logical :: has_dtwhen = .false.
+   integer :: lastcall = -huge(1), curdate = -huge(1), curmonth = -1, curweek = -1
+   integer, allocatable :: monthmask(:), weekmask(:)
+contains
+   procedure :: start => timer_start
+   procedure :: check => timer_check
+end type timer_t
 
 !> a strategy parameter
 type :: param_t
@@ -26,10 +51,12 @@ interface param
    module procedure param_real, param_int
 end interface param
 
-!> an indicator: a line and the data feed that clocks it
+!> an indicator: a line and the data feed that clocks it; with a builder, the line
+!> is rebuilt on each tick of replayed data
 type :: indicator_ref
    type(line_t) :: line
    integer :: data = 1
+   procedure(ind_builder), pointer, nopass :: builder => null()
 end type indicator_ref
 
 !> a sizer: the size of an order without one (Sizer)
@@ -67,7 +94,10 @@ type, abstract :: strategy_t
    real(kind=dp), allocatable :: hist_dt(:), hist_cash(:), hist_value(:)
    integer :: n_trades_made = 0
    logical :: opening = .false.               !< in next_open: indicators not yet advanced
+   type(timer_t), allocatable :: timers(:)    !< timers added by the strategy
 contains
+   procedure :: add_timer => strategy_add_timer
+   procedure :: before_notify => strategy_noop
    procedure :: init => strategy_noop
    procedure :: start => strategy_noop
    procedure :: stop => strategy_noop
@@ -85,6 +115,8 @@ contains
    procedure :: set_param => default_set_param
    procedure :: class_name => strategy_class_name
    procedure :: add_indicator => strategy_add_indicator
+   procedure :: add_indicator_fn => strategy_add_indicator_fn
+   procedure :: rebuild_indicators => strategy_rebuild_indicators
    procedure :: ind => strategy_ind
    procedure :: data => strategy_data
    procedure :: close => strategy_close
@@ -125,6 +157,13 @@ abstract interface
       import :: strategy_t
       class(strategy_t), intent(inout) :: self
    end subroutine strategy_proc
+   !> an indicator of a data feed (for add_indicator_fn)
+   function ind_builder(strategy, d) result(l)
+      import :: strategy_t, data_feed, line_t
+      class(strategy_t), intent(in) :: strategy
+      type(data_feed), intent(in) :: d
+      type(line_t) :: l
+   end function ind_builder
    real(kind=dp) function sizer_get(self, strategy, ci, cash, d, isbuy)
       import :: sizer_t, strategy_t, dp
       class(sizer_t), intent(inout) :: self
@@ -310,6 +349,37 @@ tmp(k)%data = 1
 if (present(data)) tmp(k)%data = data
 call move_alloc(tmp, self%indicators)
 end function strategy_add_indicator
+
+!> declare an indicator built by builder(strategy, data feed): with replayed data
+!> it is rebuilt on each tick from the bars so far, as backtrader recomputes it
+integer function strategy_add_indicator_fn(self, builder, data) result(k)
+class(strategy_t), intent(inout) :: self
+procedure(ind_builder) :: builder
+integer, intent(in), optional :: data
+integer :: d
+d = 1
+if (present(data)) d = data
+k = self%add_indicator(builder(self, self%datas(d)), d)
+self%indicators(k)%builder => builder
+end function strategy_add_indicator_fn
+
+!> rebuild the indicators of replayed data from the bars so far
+subroutine strategy_rebuild_indicators(self)
+class(strategy_t), intent(inout) :: self
+type(data_feed) :: t
+type(line_t) :: l
+integer :: k, d, n
+if (.not. allocated(self%indicators)) return
+do k = 1, size(self%indicators)
+   if (.not. associated(self%indicators(k)%builder)) cycle
+   d = self%indicators(k)%data
+   if (.not. self%datas(d)%replaying .or. .not. self%datas(d)%advanced) cycle
+   n = self%datas(d)%idx
+   t = self%datas(d)%slice_to(n)
+   l = self%indicators(k)%builder(self, t)
+   self%indicators(k)%line%v(1:n) = l%v(1:n)
+end do
+end subroutine strategy_rebuild_indicators
 
 !> the value of indicator k ago bars before the current bar of its data (ago 0
 !> the current, -1 the previous, as ind[-1])
@@ -711,6 +781,174 @@ do k = 1, size(self%analyzers)
 end do
 end function strategy_get_analyzer
 
+! ---------------------------------------------------------------- timers
+
+!> add a timer (Strategy.add_timer): when a time of day (hour, minute, second,
+!> microsecond) or when_kind session_start / session_end; offset and repeat in
+!> minutes; weekdays (1 Monday to 7) and monthdays; cheat to fire before the broker;
+!> returns its number (passed to notify_timer)
+integer function strategy_add_timer(self, when, when_kind, offset, repeat, weekdays, weekcarry, &
+   monthdays, monthcarry, cheat, strats) result(tid)
+class(strategy_t), intent(inout) :: self
+integer, intent(in), optional :: when(:), when_kind, weekdays(:), monthdays(:)
+real(kind=dp), intent(in), optional :: offset, repeat
+logical, intent(in), optional :: weekcarry, monthcarry, cheat, strats
+type(timer_t) :: t
+if (.not. allocated(self%timers)) allocate (self%timers(0))
+t = make_timer(when, when_kind, offset, repeat, weekdays, weekcarry, monthdays, monthcarry, &
+   cheat, strats)
+t%owner = self%id
+tid = size(self%timers) + 1
+t%tid = tid
+self%timers = [self%timers, t]
+end function strategy_add_timer
+
+function make_timer(when, when_kind, offset, repeat, weekdays, weekcarry, monthdays, monthcarry, &
+   cheat, strats) result(t)
+integer, intent(in), optional :: when(:), when_kind, weekdays(:), monthdays(:)
+real(kind=dp), intent(in), optional :: offset, repeat
+logical, intent(in), optional :: weekcarry, monthcarry, cheat, strats
+type(timer_t) :: t
+if (present(when)) t%when(1:size(when)) = when
+if (present(when_kind)) t%when_kind = when_kind
+if (present(offset)) t%offset = nint(offset*60000000.0_dp, int64)
+if (present(repeat)) t%repeat = nint(repeat*60000000.0_dp, int64)
+if (present(weekdays)) then
+   t%weekdays = weekdays
+else
+   allocate (t%weekdays(0))
+end if
+if (present(monthdays)) then
+   t%monthdays = monthdays
+else
+   allocate (t%monthdays(0))
+end if
+if (present(weekcarry)) t%weekcarry = weekcarry
+if (present(monthcarry)) t%monthcarry = monthcarry
+if (present(cheat)) t%cheat = cheat
+if (present(strats)) t%strats = strats
+end function make_timer
+
+subroutine timer_start(self, datas)
+class(timer_t), intent(inout) :: self
+type(data_feed), intent(in) :: datas(:)
+integer :: w(4)
+select case (self%when_kind)
+case (session_start); w = datas(self%tzdata)%sessionstart
+case (session_end); w = datas(self%tzdata)%sessionend
+case default; w = self%when
+end select
+self%isdata = self%when_kind /= session_time
+self%rstwhen = ((w(1)*60_int64 + w(2))*60_int64 + w(3))*1000000_int64 + w(4)
+self%has_dtwhen = .false.
+self%lastcall = -huge(1)
+self%nexteos = -huge(1_int64)
+self%curdate = -huge(1)
+self%curmonth = -1
+self%curweek = -1
+allocate (self%monthmask(0), self%weekmask(0))
+end subroutine timer_start
+
+!> the masks of days (Timer._check_month / _check_week, bisect on a sorted mask)
+logical function check_mask(mask, day, carry, newperiod, full) result(ret)
+integer, allocatable, intent(inout) :: mask(:)
+integer, intent(in) :: day, full(:)
+logical, intent(in) :: carry, newperiod
+integer :: dc, curday
+logical :: daycarry
+daycarry = .false.
+if (newperiod) then
+   daycarry = carry .and. size(mask) > 0
+   mask = full
+end if
+dc = count(mask < day)
+daycarry = daycarry .or. (carry .and. dc > 0)
+curday = 0
+if (dc < size(mask)) then
+   if (dc + count(mask(dc + 1:) <= day) > 0) curday = 1
+   dc = dc + curday
+end if
+mask = mask(dc + 1:)
+ret = daycarry .or. curday == 1
+end function check_mask
+
+!> whether the timer fires at date number dt (Timer.check)
+logical function timer_check(self, dt, datas) result(fired)
+class(timer_t), intent(inout) :: self
+real(kind=dp), intent(in) :: dt
+type(data_feed), intent(in) :: datas(:)
+integer(int64) :: d, nexteos
+real(kind=dp) :: dteos
+integer :: ddate, y, m, dd, iy, iw, id
+logical :: ret
+fired = .false.
+d = num_to_dtime(dt)
+ddate = dtime_ordinal(d)
+if (self%lastcall == ddate) return
+if (d > self%nexteos) then
+   call next_eos()
+   self%has_dtwhen = .false.
+   self%lastcall = -huge(1)
+end if
+if (ddate > self%curdate) then
+   self%curdate = ddate
+   ret = .true.
+   if (size(self%monthdays) > 0) then
+      call from_ordinal(ddate, y, m, dd)
+      ret = check_mask(self%monthmask, dd, self%monthcarry, m /= self%curmonth, self%monthdays)
+      self%curmonth = m
+   end if
+   if (ret .and. size(self%weekdays) > 0) then
+      call isocalendar(ddate, iy, iw, id)
+      ret = check_mask(self%weekmask, id, self%weekcarry, iw /= self%curweek, self%weekdays)
+      self%curweek = iw
+   end if
+   if (.not. ret) then
+      self%has_dtwhen = .false.
+      self%lastcall = ddate
+      return
+   end if
+end if
+if (.not. self%has_dtwhen) then
+   self%dwhen = ddate*us_per_day + self%rstwhen + self%offset
+   self%dtwhen = dtime_to_num(self%dwhen)
+   self%has_dtwhen = .true.
+end if
+if (dt < self%dtwhen) return
+self%lastwhen = self%dwhen
+if (self%repeat == 0) then
+   self%has_dtwhen = .false.
+   self%lastcall = ddate
+else
+   if (d > self%nexteos) then
+      call next_eos()
+   end if
+   do
+      self%dwhen = self%dwhen + self%repeat
+      if (self%dwhen > self%nexteos) then
+         self%has_dtwhen = .false.
+         self%lastcall = ddate
+         exit
+      end if
+      if (self%dwhen > d) then
+         self%dtwhen = dtime_to_num(self%dwhen)
+         self%dwhen = num_to_dtime(self%dtwhen)
+         exit
+      end if
+   end do
+end if
+fired = .true.
+contains
+subroutine next_eos()
+if (self%isdata) then
+   call datas(self%tzdata)%getnexteos(nexteos, dteos)
+   self%nexteos = nexteos
+else
+   self%nexteos = ddate*us_per_day + 86399999990_int64
+end if
+end subroutine next_eos
+end function timer_check
+
 ! ---------------------------------------------------------------- the engine
 
 !> the minimum periods per data feed (_periodset) and the start of analyzers
@@ -861,6 +1099,7 @@ subroutine notify_all(self)
 class(strategy_t), intent(inout) :: self
 integer :: k, j
 real(kind=dp) :: cash, value
+call self%before_notify()
 do k = 1, size(self%orderspending)
    if (self%orderspending(k)%exectype /= o_historical .or. self%orderspending(k)%histnotify) &
       call self%notify_order(self%orderspending(k))
@@ -886,12 +1125,17 @@ end do
 end subroutine notify_all
 
 !> the strategy's step after the broker's (_oncepost)
-subroutine strategy_run_oncepost(self, dt0)
+subroutine strategy_run_oncepost(self, dt0, newbar)
 class(strategy_t), intent(inout) :: self
 real(kind=dp), intent(in) :: dt0
+logical, intent(in), optional :: newbar
 integer :: s, j
-self%len = self%len + 1
+logical :: nb
+nb = .true.
+if (present(newbar)) nb = newbar
+if (nb) self%len = self%len + 1
 self%dt = dt0
+call self%rebuild_indicators()
 call notify_all(self)
 s = self%getminperstatus()
 if (s < 0) then

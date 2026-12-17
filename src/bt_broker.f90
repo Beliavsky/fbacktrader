@@ -519,11 +519,14 @@ self%pos_order = [integer ::]
 if (allocated(self%notifs)) deallocate (self%notifs)
 allocate (self%notifs(0))
 if (allocated(self%positions)) deallocate (self%positions)
+if (allocated(self%d_credit)) deallocate (self%d_credit)
+if (allocated(self%has_credit)) deallocate (self%has_credit)
 allocate (self%positions(n), self%d_credit(n), self%has_credit(n))
 self%d_credit = 0
 self%has_credit = .false.
 if (allocated(self%pchildren)) deallocate (self%pchildren)
 if (allocated(self%ocol)) deallocate (self%ocol)
+if (allocated(self%ocos)) deallocate (self%ocos)
 allocate (self%pchildren(64), self%ocol(64), self%ocos(64))
 self%ocos = 0
 self%fundval = self%fundstartval
@@ -1363,10 +1366,17 @@ integer, intent(in) :: ref
 real(kind=dp) :: popen, phigh, plow, pclose, pcreated, plimit
 integer :: d
 d = self%orders(ref)%data
-popen = self%datas(d)%open()
-phigh = self%datas(d)%high()
-plow = self%datas(d)%low()
-pclose = self%datas(d)%close()
+if (self%datas(d)%has_tick) then
+   popen = self%datas(d)%tick_open
+   phigh = self%datas(d)%tick_high
+   plow = self%datas(d)%tick_low
+   pclose = self%datas(d)%tick_close
+else
+   popen = self%datas(d)%open()
+   phigh = self%datas(d)%high()
+   plow = self%datas(d)%low()
+   pclose = self%datas(d)%close()
+end if
 pcreated = self%orders(ref)%created%price
 plimit = self%orders(ref)%created%pricelimit
 select case (self%orders(ref)%exectype)

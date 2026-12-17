@@ -5,7 +5,27 @@ module bt_feed
 use bt_base
 implicit none
 private
-public :: data_feed, read_btcsv, read_yahoo_csv, read_generic_csv, make_data, py_round_exact
+public :: data_feed, read_btcsv, read_yahoo_csv, read_generic_csv, make_data, py_round_exact, &
+   trading_calendar, dtime_of, dtime_to_num, num_to_dtime, dtime_ordinal, dtime_time_us, &
+   us_per_day
+
+integer(int64), parameter :: us_per_day = 86400000000_int64
+
+!> a trading calendar (TradingCalendar): the session's open and close times, holidays
+!> (ordinals), early days with their own times, and days off (ISO weekdays)
+type :: trading_calendar
+   integer :: open(4) = [0, 0, 0, 0]
+   integer :: close(4) = [23, 59, 59, 999990]
+   integer, allocatable :: holidays(:)
+   integer, allocatable :: early(:), early_open(:, :), early_close(:, :)
+   integer, allocatable :: offdays(:)
+contains
+   procedure :: nextday => cal_nextday
+   procedure :: schedule => cal_schedule
+   procedure :: last_weekday => cal_last_weekday
+   procedure :: last_monthday => cal_last_monthday
+   procedure :: last_yearday => cal_last_yearday
+end type trading_calendar
 
 !> a data feed: the bars (from 1) and the number of bars seen so far (len(data))
 type :: data_feed
@@ -18,6 +38,21 @@ type :: data_feed
    integer :: idx = 0                                   !< bars delivered: len(data)
    integer :: minperiod = 1
    logical :: advanced = .false.                        !< advanced in the current step
+   type(trading_calendar), allocatable :: calendar
+   ! resampled data: the source bar whose loading delivers each bar (n + 1 for the
+   ! last, delivered at the end), the source feed in the run (0 if none) and whether
+   ! a bar can be delivered as soon as the clock passes its time (days and less)
+   logical :: resampling = .false., rs_forceable = .false.
+   integer, allocatable :: rs_trigger(:), rs_member(:)
+   integer :: rs_parent = 0
+   ! replayed data: for each tick (source bar) its bar and the bar so far, and the
+   ! tick's own prices (which the broker fills at)
+   logical :: replaying = .false., has_tick = .false.
+   integer, allocatable :: rp_bar(:)
+   real(kind=dp), allocatable :: rp_dt(:), rp_o(:), rp_h(:), rp_l(:), rp_c(:), rp_v(:), &
+      rp_oi(:), tk_o(:), tk_h(:), tk_l(:), tk_c(:)
+   integer :: rp_t = 0
+   real(kind=dp) :: tick_open = 0, tick_high = 0, tick_low = 0, tick_close = 0
 contains
    procedure :: n => feed_n
    procedure :: len => feed_len
@@ -31,9 +66,172 @@ contains
    procedure :: advance_peek => feed_advance_peek
    procedure :: eos => feed_eos
    procedure :: session_end_num => feed_session_end_num
+   procedure :: getnexteos => feed_getnexteos
+   procedure :: slice_to => feed_slice_to
 end type data_feed
 
 contains
+
+! ---------------------------------------------------------------- datetimes
+
+!> a datetime as microseconds since the start of ordinal 0 (as Python's datetime)
+pure integer(int64) function dtime_of(o, hh, mm, ss, us)
+integer, intent(in) :: o, hh, mm, ss, us
+dtime_of = o*us_per_day + ((hh*60_int64 + mm)*60_int64 + ss)*1000000_int64 + us
+end function dtime_of
+
+pure integer function dtime_ordinal(t)
+integer(int64), intent(in) :: t
+dtime_ordinal = int(t/us_per_day)
+end function dtime_ordinal
+
+pure integer(int64) function dtime_time_us(t)
+integer(int64), intent(in) :: t
+dtime_time_us = mod(t, us_per_day)
+end function dtime_time_us
+
+!> the date number of a datetime (date2num)
+real(kind=dp) function dtime_to_num(t) result(x)
+integer(int64), intent(in) :: t
+integer :: y, m, d
+integer(int64) :: r
+call from_ordinal(dtime_ordinal(t), y, m, d)
+r = dtime_time_us(t)
+x = date2num(y, m, d, int(r/3600000000_int64), int(mod(r, 3600000000_int64)/60000000_int64), &
+   int(mod(r, 60000000_int64)/1000000_int64), int(mod(r, 1000000_int64)))
+end function dtime_to_num
+
+!> the datetime of a date number (num2date)
+integer(int64) function num_to_dtime(x) result(t)
+real(kind=dp), intent(in) :: x
+integer :: y, m, d, hh, mm, ss, us
+call num2date(x, y, m, d, hh, mm, ss, us)
+t = dtime_of(ordinal(y, m, d), hh, mm, ss, us)
+end function num_to_dtime
+
+! ---------------------------------------------------------------- calendar
+
+logical function cal_off(self, o)
+class(trading_calendar), intent(in) :: self
+integer, intent(in) :: o
+integer, allocatable :: off(:)
+if (allocated(self%offdays)) then
+   off = self%offdays
+else
+   off = [6, 7]
+end if
+cal_off = any(off == weekday(o) + 1)
+if (allocated(self%holidays)) cal_off = cal_off .or. any(self%holidays == o)
+end function cal_off
+
+!> the next trading day after day o (an ordinal)
+integer function cal_nextday(self, o) result(n)
+class(trading_calendar), intent(in) :: self
+integer, intent(in) :: o
+n = o
+do
+   n = n + 1
+   if (.not. cal_off(self, n)) exit
+end do
+end function cal_nextday
+
+!> the opening and closing datetimes of the session at or after datetime t
+subroutine cal_schedule(self, t, opening, closing)
+class(trading_calendar), intent(in) :: self
+integer(int64), intent(in) :: t
+integer(int64), intent(out) :: opening, closing
+integer(int64) :: day
+integer :: o, k, op(4), cl(4)
+day = t
+do
+   o = dtime_ordinal(day)
+   op = self%open
+   cl = self%close
+   if (allocated(self%early)) then
+      k = findloc(self%early, o, dim=1)
+      if (k > 0) then
+         op = self%early_open(:, k)
+         cl = self%early_close(:, k)
+      end if
+   end if
+   closing = dtime_of(o, cl(1), cl(2), cl(3), cl(4))
+   if (day > closing) then
+      day = day + us_per_day
+      cycle
+   end if
+   opening = dtime_of(o, op(1), op(2), op(3), op(4))
+   exit
+end do
+end subroutine cal_schedule
+
+logical function cal_last_weekday(self, o)
+class(trading_calendar), intent(in) :: self
+integer, intent(in) :: o
+integer :: iy, iw, id, iy2, iw2, id2
+call isocalendar(o, iy, iw, id)
+call isocalendar(self%nextday(o), iy2, iw2, id2)
+cal_last_weekday = iw /= iw2
+end function cal_last_weekday
+
+logical function cal_last_monthday(self, o)
+class(trading_calendar), intent(in) :: self
+integer, intent(in) :: o
+integer :: y, m, d, y2, m2, d2
+call from_ordinal(o, y, m, d)
+call from_ordinal(self%nextday(o), y2, m2, d2)
+cal_last_monthday = m /= m2
+end function cal_last_monthday
+
+logical function cal_last_yearday(self, o)
+class(trading_calendar), intent(in) :: self
+integer, intent(in) :: o
+integer :: y, m, d, y2, m2, d2
+call from_ordinal(o, y, m, d)
+call from_ordinal(self%nextday(o), y2, m2, d2)
+cal_last_yearday = y /= y2
+end function cal_last_yearday
+
+!> the first n bars (for rebuilding indicators of replayed data)
+function feed_slice_to(self, n) result(d)
+class(data_feed), intent(in) :: self
+integer, intent(in) :: n
+type(data_feed) :: d
+d%name = self%name
+d%timeframe = self%timeframe
+d%compression = self%compression
+d%sessionstart = self%sessionstart
+d%sessionend = self%sessionend
+d%v_dt = self%v_dt(1:n)
+d%v_open = self%v_open(1:n)
+d%v_high = self%v_high(1:n)
+d%v_low = self%v_low(1:n)
+d%v_close = self%v_close(1:n)
+d%v_volume = self%v_volume(1:n)
+d%v_oi = self%v_oi(1:n)
+d%idx = n
+end function feed_slice_to
+
+!> the end of the session of the current bar (_getnexteos): the datetime and its
+!> date number
+subroutine feed_getnexteos(self, nexteos, nextdteos)
+class(data_feed), intent(in) :: self
+integer(int64), intent(out) :: nexteos
+real(kind=dp), intent(out) :: nextdteos
+integer(int64) :: dtime, opening
+dtime = num_to_dtime(self%datetime())
+if (.not. allocated(self%calendar)) then
+   nexteos = dtime_of(dtime_ordinal(dtime), self%sessionend(1), self%sessionend(2), &
+      self%sessionend(3), self%sessionend(4))
+   nextdteos = dtime_to_num(nexteos)
+   nexteos = num_to_dtime(nextdteos)
+   do while (dtime > nexteos)
+      nexteos = nexteos + us_per_day
+   end do
+else
+   call self%calendar%schedule(dtime, opening, nexteos)
+end if
+nextdteos = dtime_to_num(nexteos)
+end subroutine feed_getnexteos
 
 integer function feed_n(self)
 class(data_feed), intent(in) :: self

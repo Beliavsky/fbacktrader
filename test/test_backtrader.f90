@@ -5,6 +5,8 @@ use backtrader
 use test_utils
 use bt_base, only: is_nan
 use test_strats
+use test_strats2
+use test_strats3
 implicit none
 type(data_feed) :: day1, yh, orc, nv
 type(line_t) :: c, l1, l2, l3
@@ -59,6 +61,7 @@ call scenario('orders', 7)
 call scenario_multi()
 call scenario('filler', 8)
 call scenario('margin', 9)
+call stage2()
 
 call finish_tests()
 
@@ -296,5 +299,140 @@ call ce%run()
 s => ce%strategy()
 call check_run(name, s)
 end subroutine scenario
+
+subroutine stage2()
+type(data_feed) :: m5, m5eos
+type(trading_calendar) :: cal
+real(kind=dp), allocatable :: x(:)
+integer :: k
+m5 = read_btcsv('data/2006-min-005.txt', timeframe=tf_minutes, compression=5)
+m5eos = read_btcsv('data/2006-min-005.txt', timeframe=tf_minutes, compression=5, &
+   sessionend=[17, 15, 0, 0])
+call chk_feed('rs_week', resample_data(day1, tf_weeks))
+call chk_feed('rs_month', resample_data(day1, tf_months))
+call chk_feed('rs_day2', resample_data(day1, tf_days, 2))
+call chk_feed('rs_15min', resample_data(m5, tf_minutes, 15))
+call chk_feed('rs_daily', resample_data(m5, tf_days))
+call chk_feed('rs_daily_eos', resample_data(m5eos, tf_days))
+cal%holidays = [ordinal(2006, 4, 14), ordinal(2006, 12, 29), ordinal(2006, 6, 2)]
+block
+   type(data_feed) :: dcal
+   dcal = day1
+   dcal%calendar = cal
+   call chk_feed('rs_week_cal', resample_data(dcal, tf_weeks))
+end block
+! a strategy on daily and weekly bars
+block
+   type(cerebro_t), target :: ce
+   call ce%adddata(day1)
+   call ce%resampledata(day1, tf_weeks)
+   call ce%addstrategy(two_frames())
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   class is (base_rec)
+      call check('twoframes.orders', s%onotes, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+   end select
+   call check('twoframes.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+end block
+! timers
+block
+   type(cerebro_t), target :: ce
+   call ce%adddata(m5eos)
+   call ce%addstrategy(timers_strat())
+   k = ce%add_timer(when=[12, 0], strats=.true., weekdays=[2], weekcarry=.true.)
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   type is (timers_strat)
+      call check('timers', s%tnotes2, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+   end select
+end block
+! signal strategies
+block
+   type(cerebro_t), target :: ce
+   call ce%adddata(day1)
+   call ce%addstrategy(sig_strat())
+   call ce%addsizer(fixed_size(stake=2.0_dp))
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   class is (sig_strat)
+      call check('sig.orders', s%onotes, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+   end select
+   call check('sig.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+end block
+block
+   type(cerebro_t), target :: ce
+   call ce%adddata(day1)
+   call ce%addstrategy(sig2_strat())
+   call ce%addsizer(fixed_size(stake=2.0_dp))
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   class is (sig_strat)
+      call check('sig2.orders', s%onotes, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+   end select
+   call check('sig2.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+end block
+! optimization
+block
+   type(cerebro_t), target :: ce
+   type(strategy_box), allocatable :: runs(:)
+   class(analyzer_t), pointer :: a
+   call ce%adddata(day1)
+   call ce%addsizer(fixed_size(stake=1.0_dp))
+   call ce%addanalyzer(returns_an(), 'ret')
+   call ce%optstrategy(sma_cross(), [opt_values('fast', [5, 10]), opt_values('slow', [20, 30])], &
+      runs)
+   allocate (x(size(runs)))
+   do k = 1, size(runs)
+      a => runs(k)%s%get_analyzer('ret')
+      select type (a)
+      type is (returns_an)
+         x(k) = a%rtot
+      end select
+   end do
+   call check('opt', x, atol=1.0e-12_dp, rtol=1.0e-10_dp)
+end block
+! replay
+block
+   type(cerebro_t), target :: ce
+   call ce%replaydata(day1, tf_weeks)
+   call ce%addstrategy(replay_sma())
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   type is (replay_sma)
+      call check('replay_w.orders', s%onotes, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+      call check('replay_w.seen', s%seen, atol=1.0e-9_dp, rtol=1.0e-13_dp)
+   end select
+   call check('replay_w.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+end block
+block
+   type(cerebro_t), target :: ce
+   call ce%replaydata(m5, tf_days)
+   call ce%addstrategy(replay_ema())
+   call ce%run()
+   s => ce%strategy()
+   select type (s)
+   type is (replay_ema)
+      call check('replay_d.orders', s%onotes, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+      call check('replay_d.seen', s%seen, atol=1.0e-9_dp, rtol=1.0e-13_dp)
+   end select
+   call check('replay_d.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+end block
+end subroutine stage2
+
+subroutine chk_feed(name, d)
+character(len=*), intent(in) :: name
+type(data_feed), intent(in) :: d
+call check(name//'.dt', d%v_dt, atol=1.0e-9_dp, rtol=0.0_dp)
+call check(name//'.o', d%v_open, atol=1.0e-9_dp, rtol=0.0_dp)
+call check(name//'.h', d%v_high, atol=1.0e-9_dp, rtol=0.0_dp)
+call check(name//'.l', d%v_low, atol=1.0e-9_dp, rtol=0.0_dp)
+call check(name//'.c', d%v_close, atol=1.0e-9_dp, rtol=0.0_dp)
+call check(name//'.v', d%v_volume, atol=1.0e-9_dp, rtol=0.0_dp)
+end subroutine chk_feed
 
 end program test_backtrader

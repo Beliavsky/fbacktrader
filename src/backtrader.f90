@@ -8,6 +8,8 @@ use bt_lines
 use bt_broker
 use bt_strategy
 use bt_analyzers
+use bt_resample
+use bt_signal
 use bt_cerebro
 implicit none
 public

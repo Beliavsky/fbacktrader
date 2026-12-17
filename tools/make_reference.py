@@ -344,6 +344,188 @@ class BigOrders(Base):
 run('filler', BigOrders, [yahoo('yhoo-1996-2014.txt')], broker=filler)
 run('margin', BigOrders, [yahoo('yhoo-1996-2014.txt')])
 
+
+# --- stage 2: resampling, timers, signals, optimization, calendars
+import datetime as _dt
+
+
+class Noop(Base):
+    def next(self):
+        pass
+
+
+def put_feed(name, d):
+    put(f'{name}.dt', d.datetime.array)
+    put(f'{name}.o', d.open.array)
+    put(f'{name}.h', d.high.array)
+    put(f'{name}.l', d.low.array)
+    put(f'{name}.c', d.close.array)
+    put(f'{name}.v', d.volume.array)
+
+
+def resampled(name, path, tf, comp, cal=None, **kw):
+    reset()
+    c = bt.Cerebro()
+    if cal is not None:
+        c.addcalendar(cal)
+    d = bt.feeds.BacktraderCSVData(dataname=os.path.join(DATA, path), **kw)
+    c.resampledata(d, timeframe=tf, compression=comp)
+    c.addstrategy(Noop)
+    s = c.run()[0]
+    put_feed(name, s.datas[0])
+
+
+resampled('rs_week', '2006-day-001.txt', bt.TimeFrame.Weeks, 1)
+resampled('rs_month', '2006-day-001.txt', bt.TimeFrame.Months, 1)
+resampled('rs_day2', '2006-day-001.txt', bt.TimeFrame.Days, 2)
+resampled('rs_15min', '2006-min-005.txt', bt.TimeFrame.Minutes, 15, timeframe=bt.TimeFrame.Minutes,
+          compression=5)
+resampled('rs_daily', '2006-min-005.txt', bt.TimeFrame.Days, 1, timeframe=bt.TimeFrame.Minutes,
+          compression=5)
+resampled('rs_daily_eos', '2006-min-005.txt', bt.TimeFrame.Days, 1, timeframe=bt.TimeFrame.Minutes,
+          compression=5, sessionend=_dt.time(17, 15))
+HOLIDAYS = [_dt.date(2006, 4, 14), _dt.date(2006, 12, 29), _dt.date(2006, 6, 2)]
+resampled('rs_week_cal', '2006-day-001.txt', bt.TimeFrame.Weeks, 1,
+          cal=bt.TradingCalendar(holidays=HOLIDAYS))
+
+
+class TwoFrames(Base):
+    def __init__(self):
+        super().__init__()
+        self.wsma = bt.ind.SMA(self.data1, period=5)
+
+    def next(self):
+        if not self.position and self.data0.close[0] > self.wsma[0]:
+            self.buy(size=2)
+        elif self.position and self.data0.close[0] < self.wsma[0]:
+            self.close()
+
+
+reset()
+c = bt.Cerebro()
+d = bt.feeds.BacktraderCSVData(dataname=os.path.join(DATA, '2006-day-001.txt'))
+c.adddata(d)
+c.resampledata(d, timeframe=bt.TimeFrame.Weeks)
+c.addstrategy(TwoFrames)
+c.addanalyzer(Recorder, _name='rec')
+s = c.run()[0]
+put('twoframes.orders', s.onotes)
+put('twoframes.value', s.analyzers.rec.value)
+
+
+class Timers(Base):
+    def __init__(self):
+        super().__init__()
+        self.tnotes2 = []
+        self.mytimers = []
+        self.mytimers.append(self.add_timer(when=_dt.time(10, 30), repeat=_dt.timedelta(minutes=30),
+                       weekdays=[1, 3, 5]))
+        self.mytimers.append(self.add_timer(when=bt.timer.SESSION_END, cheat=True))
+        self.mytimers.append(self.add_timer(when=_dt.time(9, 0), offset=_dt.timedelta(minutes=20),
+                                            monthdays=[3, 15, 31], monthcarry=True))
+
+    def notify_timer(self, timer, when, *args, **kwargs):
+        tid = self.mytimers.index(timer) + 1 if timer in self.mytimers else 1001
+        self.tnotes2 += [tid, bt.date2num(when), len(self)]
+
+    def next(self):
+        pass
+
+
+reset()
+c = bt.Cerebro()
+c.adddata(bt.feeds.BacktraderCSVData(dataname=os.path.join(DATA, '2006-min-005.txt'),
+                                     timeframe=bt.TimeFrame.Minutes, compression=5,
+                                     sessionend=_dt.time(17, 15)))
+c.addstrategy(Timers)
+c.add_timer(when=_dt.time(12, 0), strats=True, weekdays=[2], weekcarry=True)
+s = c.run()[0]
+put('timers', s.tnotes2)
+
+
+class Sig(bt.SignalStrategy):
+    def __init__(self):
+        self.onotes = []
+        sma = bt.ind.SMA(period=20)
+        self.signal_add(bt.SIGNAL_LONGSHORT, self.data.close - sma)
+
+    def notify_order(self, o):
+        e = o.executed
+        self.onotes += [o.ref, o.status, e.size, e.price, e.value, e.comm, e.pnl, e.dt]
+
+
+class Sig2(Sig):
+    def __init__(self):
+        self.onotes = []
+        sma = bt.ind.SMA(period=10)
+        self.signal_add(bt.SIGNAL_LONG, self.data.close - sma)
+        self.signal_add(bt.SIGNAL_LONGEXIT, bt.ind.CrossOver(self.data.close, bt.ind.SMA(period=30)))
+
+
+for name, cls in (('sig', Sig), ('sig2', Sig2)):
+    reset()
+    c = bt.Cerebro()
+    c.adddata(day1())
+    c.addstrategy(cls)
+    c.addsizer(bt.sizers.FixedSize, stake=2)
+    c.addanalyzer(Recorder, _name='rec')
+    s = c.run()[0]
+    put(f'{name}.orders', s.onotes)
+    put(f'{name}.value', s.analyzers.rec.value)
+
+reset()
+c = bt.Cerebro(maxcpus=1)
+c.adddata(day1())
+c.optstrategy(SmaCross, fast=[5, 10], slow=[20, 30])
+c.addsizer(bt.sizers.FixedSize, stake=1)
+c.addanalyzer(bt.analyzers.Returns, _name='ret')
+runs = c.run()
+put('opt', [r[0].analyzers.ret.get_analysis()['rtot'] for r in runs])
+
+
+# --- replay: bars built tick by tick
+class ReplaySma(Base):
+    def __init__(self):
+        super().__init__()
+        self.sma = bt.ind.SMA(period=3)
+        self.seen = []
+
+    def next(self):
+        self.seen.append(self.sma[0])
+        if not self.position and self.data.close[0] > self.sma[0]:
+            self.buy(size=1)
+        elif self.position and self.data.close[0] < self.sma[0]:
+            self.close()
+
+
+class ReplayEma(Base):
+    def __init__(self):
+        super().__init__()
+        self.ema = bt.ind.EMA(period=5)
+        self.seen = []
+
+    def next(self):
+        self.seen.append(self.ema[0])
+        if not self.position and self.data.close[0] > self.ema[0]:
+            self.buy(size=1, exectype=bt.Order.Stop, price=self.data.close[0] * 1.001)
+        elif self.position and self.data.close[0] < self.ema[0]:
+            self.close()
+
+
+for name, cls, path, kw, tf in (
+        ('replay_w', ReplaySma, '2006-day-001.txt', {}, bt.TimeFrame.Weeks),
+        ('replay_d', ReplayEma, '2006-min-005.txt',
+         dict(timeframe=bt.TimeFrame.Minutes, compression=5), bt.TimeFrame.Days)):
+    reset()
+    c = bt.Cerebro()
+    c.replaydata(bt.feeds.BacktraderCSVData(dataname=os.path.join(DATA, path), **kw), timeframe=tf)
+    c.addstrategy(cls)
+    c.addanalyzer(Recorder, _name='rec')
+    s = c.run()[0]
+    put(f'{name}.orders', s.onotes)
+    put(f'{name}.value', s.analyzers.rec.value)
+    put(f'{name}.seen', s.seen)
+
 with open(OUT, 'w') as f:
     f.write('\n'.join(lines) + '\n')
 print(len(lines), 'reference lines')
