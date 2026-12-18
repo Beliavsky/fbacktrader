@@ -99,6 +99,7 @@ end type trade_history_t
 type :: trade_t
    integer :: ref = 0, data = 1, tradeid = 0, status = trade_created
    real(kind=dp) :: size = 0, price = 0, value = 0, commission = 0, pnl = 0, pnlcomm = 0
+   real(kind=dp) :: peak_size = 0                 !< the largest size held (signed)
    logical :: justopened = .false., isopen = .false., isclosed = .false., long = .false.
    integer :: baropen = 0, barclose = 0, barlen = 0
    real(kind=dp) :: dtopen = 0, dtclose = 0
@@ -171,6 +172,7 @@ contains
    procedure :: slip_up => broker_slip_up
    procedure :: slip_down => broker_slip_down
    procedure :: orders_open => broker_orders_open
+   procedure :: position_value => broker_position_value
 end type broker_t
 
 contains
@@ -766,6 +768,20 @@ end if
 self%unrealized = unrealized
 ret = merge(self%valuelever, self%value, lv)
 end function broker_get_value_datas
+
+!> the value of the position in data feed d at its current close, without the
+!> side effects of get_value (as getvalue(datas=[d]) computes it)
+real(kind=dp) function broker_position_value(self, d) result(v)
+class(broker_t), intent(in) :: self
+integer, intent(in) :: d
+integer :: ci
+ci = self%getcommissioninfo(d)
+if (.not. self%shortcash) then
+   v = self%comminfos(ci)%getvalue(self%positions(d), self%datas(d)%close())
+else
+   v = self%comminfos(ci)%getvaluesize(self%positions(d)%size, self%datas(d)%close())
+end if
+end function broker_position_value
 
 !> the refs of the open orders (get_orders_open)
 function broker_orders_open(self) result(refs)

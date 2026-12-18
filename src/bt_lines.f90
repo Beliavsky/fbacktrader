@@ -9,7 +9,10 @@ use bt_feed
 use, intrinsic :: iso_c_binding, only: c_double
 implicit none
 private
-public :: c_pow
+public :: c_pow, if_l, const_l, bt_dema, bt_tema, bt_hma, bt_zlema, bt_kama, bt_envelope, &
+   bt_ppo, find_first_index, bt_aroon, bt_cci, bt_directional, bt_williams_r, bt_williams_ad, &
+   bt_ultimate, bt_trix, bt_dpo, bt_percent_change, bt_percent_rank, bt_awesome, bt_accdec, &
+   bt_vortex
 public :: line_t, as_line, data_line, lag, add, sub, mul, divide, gt, lt, and_l, max_l, min_l, &
    abs_l, pow_l, scalar_mul, scalar_add, scalar_sub, scalar_div_by, &
    bt_average, bt_exp_smoothing, bt_weighted_average, bt_highest, bt_lowest, bt_sumn, &
@@ -696,5 +699,415 @@ if (present(period)) p = period
 dp_ = lag(a, p)
 l = divide(sub(a, dp_), dp_)
 end function bt_roc
+
+! ---------------------------------------------------------------- more indicators
+
+!> c ? a : b elementwise (If), from the largest minimum period
+function if_l(c, a, b) result(l)
+type(line_t), intent(in) :: c, a, b
+type(line_t) :: l
+integer :: i
+l%v = c%v
+l%minperiod = max(c%minperiod, a%minperiod, b%minperiod)
+l%v = nan()
+do i = l%minperiod, size(c%v)
+   if (c%v(i) /= 0 .or. is_nan(c%v(i))) then
+      l%v(i) = a%v(i)
+   else
+      l%v(i) = b%v(i)
+   end if
+end do
+end function if_l
+
+!> a line of a constant value
+function const_l(a, x) result(l)
+type(line_t), intent(in) :: a
+real(kind=dp), intent(in) :: x
+type(line_t) :: l
+l%v = a%v
+l%v = x
+l%minperiod = 1
+end function const_l
+
+!> the double exponential moving average (DEMA): 2 ema - ema(ema)
+function bt_dema(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l, e1
+integer :: p
+p = 30
+if (present(period)) p = period
+e1 = bt_ema(a, p)
+l = sub(scalar_mul(2.0_dp, e1), bt_ema(e1, p))
+end function bt_dema
+
+!> the triple exponential moving average (TEMA): 3 e1 - 3 e2 + e3
+function bt_tema(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l, e1, e2, e3
+integer :: p
+p = 30
+if (present(period)) p = period
+e1 = bt_ema(a, p)
+e2 = bt_ema(e1, p)
+e3 = bt_ema(e2, p)
+l = add(sub(scalar_mul(3.0_dp, e1), scalar_mul(3.0_dp, e2)), e3)
+end function bt_tema
+
+!> the Hull moving average (HMA): wma(2 wma(period/2) - wma(period), sqrt(period))
+function bt_hma(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l
+integer :: p
+p = 30
+if (present(period)) p = period
+l = bt_wma(sub(scalar_mul(2.0_dp, bt_wma(a, p/2)), bt_wma(a, p)), &
+   int(c_pow(real(p, dp), 0.5_dp)))
+end function bt_hma
+
+!> the zero-lag exponential moving average (ZLEMA): ema of 2 x - x((period-1)/2 ago)
+function bt_zlema(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l
+integer :: p
+p = 30
+if (present(period)) p = period
+l = bt_ema(sub(scalar_mul(2.0_dp, a), lag(a, (p - 1)/2)), p)
+end function bt_zlema
+
+!> Kaufman's adaptive moving average (KAMA): exponential smoothing with
+!> (er (fast - slow) + slow)^2 from the efficiency ratio er
+function bt_kama(a, period, fast, slow) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period, fast, slow
+type(line_t) :: l, direction, volatility, er, sc
+real(kind=dp) :: f, s, prev
+integer :: p, pf, ps, i, mp
+p = 30; pf = 2; ps = 30
+if (present(period)) p = period
+if (present(fast)) pf = fast
+if (present(slow)) ps = slow
+direction = sub(a, lag(a, p))
+volatility = bt_sumn(abs_l(sub(a, lag(a, 1))), p)
+er = abs_l(divide(direction, volatility))
+f = 2.0_dp/(pf + 1.0_dp)
+s = 2.0_dp/(ps + 1.0_dp)
+sc = pow_l(scalar_add(scalar_mul(f - s, er), s), 2.0_dp)
+! ExponentialSmoothingDynamic: the seed is the average of the first period values
+mp = a%minperiod + p - 1 + max(0, sc%minperiod - p)
+l%v = a%v
+l%v = nan()
+l%minperiod = mp
+if (mp > size(a%v)) return
+i = mp
+l%v(i) = fsum(a%v(i - p + 1:i))/p
+prev = l%v(i)
+do i = mp + 1, size(a%v)
+   prev = prev*(1.0_dp - sc%v(i)) + a%v(i)*sc%v(i)
+   l%v(i) = prev
+end do
+end function bt_kama
+
+!> envelope bands perc percent above and below a line (Envelope)
+subroutine bt_envelope(a, top, bot, perc)
+type(line_t), intent(in) :: a
+type(line_t), intent(out) :: top, bot
+real(kind=dp), intent(in), optional :: perc
+real(kind=dp) :: p
+p = 2.5_dp
+if (present(perc)) p = perc
+p = p/100.0_dp
+top = a
+top%v(a%minperiod:) = a%v(a%minperiod:)*(1.0_dp + p)
+bot = a
+bot%v(a%minperiod:) = a%v(a%minperiod:)*(1.0_dp - p)
+end subroutine bt_envelope
+
+!> the price oscillator (PriceOscillator, ma1 - ma2) and the percentage price
+!> oscillator (PercentagePriceOscillator: ppo, its signal and histogram)
+subroutine bt_ppo(a, po, ppo, signal, histo, period1, period2, period_signal, movav, short)
+type(line_t), intent(in) :: a
+type(line_t), intent(out) :: po
+type(line_t), intent(out), optional :: ppo, signal, histo
+integer, intent(in), optional :: period1, period2, period_signal, movav
+logical, intent(in), optional :: short
+type(line_t) :: ma1, ma2, pp, sg
+integer :: p1, p2, ps, k
+logical :: sh
+p1 = 12; p2 = 26; ps = 9; k = movav_exponential; sh = .false.
+if (present(period1)) p1 = period1
+if (present(period2)) p2 = period2
+if (present(period_signal)) ps = period_signal
+if (present(movav)) k = movav
+if (present(short)) sh = short
+ma1 = bt_movav(a, p1, k)
+ma2 = bt_movav(a, p2, k)
+po = sub(ma1, ma2)
+if (sh) then
+   pp = divide(scalar_mul(100.0_dp, po), ma1)
+else
+   pp = divide(scalar_mul(100.0_dp, po), ma2)
+end if
+sg = bt_movav(pp, ps, k)
+if (present(ppo)) ppo = pp
+if (present(signal)) signal = sg
+if (present(histo)) histo = sub(pp, sg)
+end subroutine bt_ppo
+
+!> the bars since the highest (or lowest) of the last period values, the latest one
+!> first (FindFirstIndexHighest / Lowest)
+function find_first_index(a, period, highest) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in) :: period
+logical, intent(in) :: highest
+type(line_t) :: l
+integer :: i, j
+real(kind=dp) :: m
+l%v = a%v
+l%v = nan()
+l%minperiod = a%minperiod + period - 1
+do i = l%minperiod, size(a%v)
+   m = a%v(i - period + 1)
+   do j = i - period + 2, i
+      if (highest) then
+         if (a%v(j) > m) m = a%v(j)
+      else
+         if (a%v(j) < m) m = a%v(j)
+      end if
+   end do
+   do j = i, i - period + 1, -1
+      if (a%v(j) == m) then
+         l%v(i) = i - j
+         exit
+      end if
+   end do
+end do
+end function find_first_index
+
+!> Aroon up and down (AroonUpDown) and the oscillator, up - down
+subroutine bt_aroon(d, up, down, osc, period)
+type(data_feed), intent(in) :: d
+type(line_t), intent(out) :: up, down
+type(line_t), intent(out), optional :: osc
+integer, intent(in), optional :: period
+integer :: p
+p = 14
+if (present(period)) p = period
+up = scalar_mul(100.0_dp/p, scalar_sub(real(p, dp), find_first_index(data_line(d, 'high'), &
+   p + 1, .true.)))
+down = scalar_mul(100.0_dp/p, scalar_sub(real(p, dp), find_first_index(data_line(d, 'low'), &
+   p + 1, .false.)))
+if (present(osc)) osc = sub(up, down)
+end subroutine bt_aroon
+
+!> the commodity channel index (CCI)
+function bt_cci(d, period, factor, movav) result(l)
+type(data_feed), intent(in) :: d
+integer, intent(in), optional :: period, movav
+real(kind=dp), intent(in), optional :: factor
+type(line_t) :: l, tp, tpmean, dev, meandev
+integer :: p, k
+real(kind=dp) :: f
+p = 20; k = movav_simple; f = 0.015_dp
+if (present(period)) p = period
+if (present(movav)) k = movav
+if (present(factor)) f = factor
+tp = add(add(data_line(d, 'high'), data_line(d, 'low')), data_line(d, 'close'))
+tp%v(tp%minperiod:) = tp%v(tp%minperiod:)/3.0_dp
+tpmean = bt_movav(tp, p, k)
+dev = sub(tp, tpmean)
+meandev = bt_movav(abs_l(sub(tp, tpmean)), p, k)
+l = divide(dev, scalar_mul(f, meandev))
+end function bt_cci
+
+!> the directional movement indicators: +DI, -DI, ADX and ADXR
+!> (DirectionalMovement)
+subroutine bt_directional(d, plusdi, minusdi, adx, adxr, period, movav)
+type(data_feed), intent(in) :: d
+type(line_t), intent(out) :: plusdi, minusdi
+type(line_t), intent(out), optional :: adx, adxr
+integer, intent(in), optional :: period, movav
+type(line_t) :: atr, hi, lo, upmove, downmove, zero, plusdm, minusdm, dx, ax
+integer :: p, k
+p = 14; k = movav_smoothed
+if (present(period)) p = period
+if (present(movav)) k = movav
+atr = bt_atr(d, p, k)
+hi = data_line(d, 'high')
+lo = data_line(d, 'low')
+upmove = sub(hi, lag(hi, 1))
+downmove = sub(lag(lo, 1), lo)
+zero = const_l(hi, 0.0_dp)
+plusdm = if_l(and_l(gt(upmove, downmove), gt(upmove, zero)), upmove, zero)
+minusdm = if_l(and_l(gt(downmove, upmove), gt(downmove, zero)), downmove, zero)
+plusdi = divide(scalar_mul(100.0_dp, bt_movav(plusdm, p, k)), atr)
+minusdi = divide(scalar_mul(100.0_dp, bt_movav(minusdm, p, k)), atr)
+dx = divide(abs_l(sub(plusdi, minusdi)), add(plusdi, minusdi))
+ax = scalar_mul(100.0_dp, bt_movav(dx, p, k))
+if (present(adx)) adx = ax
+if (present(adxr)) then
+   adxr = add(ax, lag(ax, p))
+   adxr%v(adxr%minperiod:) = adxr%v(adxr%minperiod:)/2.0_dp
+end if
+end subroutine bt_directional
+
+!> Williams %R: -100 (highest high - close) / (highest high - lowest low)
+function bt_williams_r(d, period) result(l)
+type(data_feed), intent(in) :: d
+integer, intent(in), optional :: period
+type(line_t) :: l, h, lo, c
+integer :: p
+p = 14
+if (present(period)) p = period
+h = bt_highest(data_line(d, 'high'), p)
+lo = bt_lowest(data_line(d, 'low'), p)
+c = data_line(d, 'close')
+l = divide(scalar_mul(-100.0_dp, sub(h, c)), sub(h, lo))
+end function bt_williams_r
+
+!> Williams' accumulation/distribution (WilliamsAD)
+function bt_williams_ad(d) result(l)
+type(data_feed), intent(in) :: d
+type(line_t) :: l, c, pc, upday, downday, tl, th, zero, adup, addown
+c = data_line(d, 'close')
+pc = lag(c, 1)
+zero = const_l(c, 0.0_dp)
+upday = max_l(sub(c, pc), zero)
+downday = max_l(sub(pc, c), zero)
+tl = min_l(data_line(d, 'low'), pc)
+th = max_l(data_line(d, 'high'), pc)
+adup = if_l(upday, sub(c, tl), zero)
+addown = if_l(downday, sub(c, th), zero)
+l = bt_accum(add(adup, addown))
+end function bt_williams_ad
+
+!> the ultimate oscillator
+function bt_ultimate(d, p1, p2, p3) result(l)
+type(data_feed), intent(in) :: d
+integer, intent(in), optional :: p1, p2, p3
+type(line_t) :: l, bp, tr, pc, av7, av14, av28
+integer :: q1, q2, q3
+real(kind=dp) :: factor
+q1 = 7; q2 = 14; q3 = 28
+if (present(p1)) q1 = p1
+if (present(p2)) q2 = p2
+if (present(p3)) q3 = p3
+pc = lag(data_line(d, 'close'), 1)
+bp = sub(data_line(d, 'close'), min_l(data_line(d, 'low'), pc))
+tr = bt_truerange(d)
+av7 = divide(bt_sumn(bp, q1), bt_sumn(tr, q1))
+av14 = divide(bt_sumn(bp, q2), bt_sumn(tr, q2))
+av28 = divide(bt_sumn(bp, q3), bt_sumn(tr, q3))
+factor = 100.0_dp/(4.0_dp + 2.0_dp + 1.0_dp)
+l = add(add(scalar_mul(4.0_dp*factor, av7), scalar_mul(2.0_dp*factor, av14)), &
+   scalar_mul(factor, av28))
+end function bt_ultimate
+
+!> TRIX: the percent change of a triple exponential smoothing; signal its EMA
+subroutine bt_trix(a, trix, signal, period, sigperiod)
+type(line_t), intent(in) :: a
+type(line_t), intent(out) :: trix
+type(line_t), intent(out), optional :: signal
+integer, intent(in), optional :: period, sigperiod
+type(line_t) :: e3
+integer :: p, ps
+p = 15; ps = 9
+if (present(period)) p = period
+if (present(sigperiod)) ps = sigperiod
+e3 = bt_ema(bt_ema(bt_ema(a, p), p), p)
+trix = scalar_mul(100.0_dp, scalar_add(divide(e3, lag(e3, 1)), -1.0_dp))
+if (present(signal)) signal = bt_ema(trix, ps)
+end subroutine bt_trix
+
+!> the detrended price oscillator (DPO): value - the moving average period/2 + 1 ago
+function bt_dpo(a, period, movav) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period, movav
+type(line_t) :: l
+integer :: p, k, ago
+p = 20; k = movav_simple
+if (present(period)) p = period
+if (present(movav)) k = movav
+ago = floor(-real(p, dp)/2) + 1
+l = sub(a, lag(bt_movav(a, p, k), -ago))
+end function bt_dpo
+
+!> the percent change over period bars (PercentChange): x / x(period ago) - 1
+function bt_percent_change(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l
+integer :: p
+p = 30
+if (present(period)) p = period
+l = scalar_add(divide(a, lag(a, p)), -1.0_dp)
+end function bt_percent_change
+
+!> the share of the last period values below the latest (PercentRank)
+function bt_percent_rank(a, period) result(l)
+type(line_t), intent(in) :: a
+integer, intent(in), optional :: period
+type(line_t) :: l
+integer :: p, i
+p = 50
+if (present(period)) p = period
+l%v = a%v
+l%v = nan()
+l%minperiod = a%minperiod + p - 1
+do i = l%minperiod, size(a%v)
+   l%v(i) = real(count(a%v(i - p + 1:i) < a%v(i)), dp)/p
+end do
+end function bt_percent_rank
+
+!> the awesome oscillator: fast - slow moving averages of the median price
+function bt_awesome(d, fast, slow, movav) result(l)
+type(data_feed), intent(in) :: d
+integer, intent(in), optional :: fast, slow, movav
+type(line_t) :: l, med
+integer :: f, s, k
+f = 5; s = 34; k = movav_simple
+if (present(fast)) f = fast
+if (present(slow)) s = slow
+if (present(movav)) k = movav
+med = add(data_line(d, 'high'), data_line(d, 'low'))
+med%v = med%v/2.0_dp
+l = sub(bt_movav(med, f, k), bt_movav(med, s, k))
+end function bt_awesome
+
+!> the acceleration/deceleration oscillator: awesome - its moving average
+function bt_accdec(d, period, movav) result(l)
+type(data_feed), intent(in) :: d
+integer, intent(in), optional :: period, movav
+type(line_t) :: l, ao
+integer :: p, k
+p = 5; k = movav_simple
+if (present(period)) p = period
+if (present(movav)) k = movav
+ao = bt_awesome(d)
+l = sub(ao, bt_movav(ao, p, k))
+end function bt_accdec
+
+!> the vortex indicator: VI+ and VI-
+subroutine bt_vortex(d, vi_plus, vi_minus, period)
+type(data_feed), intent(in) :: d
+type(line_t), intent(out) :: vi_plus, vi_minus
+integer, intent(in), optional :: period
+type(line_t) :: h, lo, c, vmp, vmm, tr
+integer :: p
+p = 14
+if (present(period)) p = period
+h = data_line(d, 'high')
+lo = data_line(d, 'low')
+c = data_line(d, 'close')
+vmp = bt_sumn(abs_l(sub(h, lag(lo, 1))), p)
+vmm = bt_sumn(abs_l(sub(lo, lag(h, 1))), p)
+tr = bt_sumn(max_l(max_l(abs_l(sub(h, lo)), abs_l(sub(h, lag(c, 1)))), &
+   abs_l(sub(lo, lag(c, 1)))), p)
+vi_plus = divide(vmp, tr)
+vi_minus = divide(vmm, tr)
+end subroutine bt_vortex
 
 end module bt_lines

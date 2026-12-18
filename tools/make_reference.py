@@ -316,6 +316,7 @@ class Rebalance(Base):
 MULTI_ANALYZERS = ANALYZERS + [
     (bt.analyzers.PositionsValue, {'cash': True}, 'pv'),
     (bt.analyzers.Transactions, {}, 'tx'),
+    (bt.analyzers.PyFolio, {}, 'pf'),
 ]
 s = run('multi', Rebalance, [yahoo('yhoo-1996-2014.txt'), yahoo('orcl-1995-2014.txt'),
                              yahoo('nvda-1999-2014.txt')],
@@ -325,6 +326,9 @@ pv = s.analyzers.pv.get_analysis()
 put('multi.pv', [x for v in pv.values() for x in v])
 tx = s.analyzers.tx.get_analysis()
 put('multi.tx', [x for v in tx.values() for e in v for x in (e[0], e[1], e[2], e[4])])
+pf = s.analyzers.pf.get_analysis()
+put('multi.pf_returns', list(pf['returns'].values()))
+put('multi.pf_positions', [x for k, v in pf['positions'].items() if k != 'Datetime' for x in v])
 
 
 # --- partial fills by volume
@@ -525,6 +529,87 @@ for name, cls, path, kw, tf in (
     put(f'{name}.orders', s.onotes)
     put(f'{name}.value', s.analyzers.rec.value)
     put(f'{name}.seen', s.seen)
+
+
+# --- filters
+def filtered(name, path, filters=(), datacls=None, dkw=None, **kw):
+    reset()
+    c = bt.Cerebro()
+    d = bt.feeds.BacktraderCSVData(dataname=os.path.join(DATA, path), **kw)
+    for f, fkw in filters:
+        d.addfilter(f, **fkw)
+    if datacls is not None:
+        d = datacls(dataname=d, **(dkw or {}))
+    c.adddata(d)
+    c.addstrategy(Noop)
+    s = c.run()[0]
+    put_feed(name, s.datas[0])
+
+
+MIN5 = dict(timeframe=bt.TimeFrame.Minutes, compression=5, sessionstart=_dt.time(9, 0),
+            sessionend=_dt.time(17, 30))
+filtered('f_ha', '2006-day-001.txt', [(bt.filters.HeikinAshi, {})])
+filtered('f_renko', '2006-day-001.txt', [(bt.filters.Renko, {'size': 20.0})])
+filtered('f_renko_auto', '2006-day-001.txt', [(bt.filters.Renko, {'hilo': True})])
+filtered('f_session', '2006-min-005.txt', [(bt.filters.SessionFilter, {})],
+         **dict(MIN5, sessionstart=_dt.time(10, 0), sessionend=_dt.time(16, 0)))
+filtered('f_sfiller', '2006-min-005.txt', [(bt.filters.SessionFiller, {})], **MIN5)
+filtered('f_caldays', '2006-day-001.txt', [(bt.filters.CalendarDays, {'fill_price': 0})])
+filtered('f_split', '2006-day-001.txt', [(bt.filters.DaySplitter_Close, {})],
+         sessionstart=_dt.time(9, 0), sessionend=_dt.time(17, 30))
+
+
+# --- more indicators
+class Inds2(bt.Strategy):
+    def __init__(self):
+        c = self.data.close
+        self.lines_ = dict(
+            dema=bt.ind.DEMA(c, period=10), tema=bt.ind.TEMA(c, period=10),
+            hma=bt.ind.HMA(c, period=16), zlema=bt.ind.ZLEMA(c, period=12),
+            kama=bt.ind.KAMA(c, period=10), cci=bt.ind.CCI(self.data),
+            wr=bt.ind.WilliamsR(self.data), wad=bt.ind.WilliamsAD(self.data),
+            uo=bt.ind.UltimateOscillator(self.data), dpo=bt.ind.DPO(c, period=20),
+            dpo21=bt.ind.DPO(c, period=21), pctchange=bt.ind.PctChange(c, period=10),
+            pctrank=bt.ind.PercentRank(c, period=20), ao=bt.ind.AwesomeOscillator(self.data),
+            accdec=bt.ind.AccelerationDecelerationOscillator(self.data))
+        self.env = bt.ind.SMAEnvelope(c, period=20)
+        self.ppo = bt.ind.PPO(c)
+        self.po = bt.ind.PriceOscillator(c)
+        self.aroon = bt.ind.AroonUpDownOscillator(self.data)
+        self.dm = bt.ind.DirectionalMovement(self.data)
+        self.trix = bt.ind.TrixSignal(c)
+        self.vortex = bt.ind.Vortex(self.data)
+
+    def next(self):
+        pass
+
+    def stop(self):
+        for k, v in self.lines_.items():
+            put(f'ind2.{k}', v.array)
+        put('ind2.envtop', self.env.top.array)
+        put('ind2.envbot', self.env.bot.array)
+        put('ind2.po', self.po.po.array)
+        put('ind2.ppo', self.ppo.ppo.array)
+        put('ind2.ppo_signal', self.ppo.signal.array)
+        put('ind2.ppo_histo', self.ppo.histo.array)
+        put('ind2.aroonup', self.aroon.aroonup.array)
+        put('ind2.aroondown', self.aroon.aroondown.array)
+        put('ind2.aroonosc', self.aroon.aroonosc.array)
+        put('ind2.plusdi', self.dm.plusDI.array)
+        put('ind2.minusdi', self.dm.minusDI.array)
+        put('ind2.adx', self.dm.adx.array)
+        put('ind2.adxr', self.dm.adxr.array)
+        put('ind2.trix', self.trix.trix.array)
+        put('ind2.trix_signal', self.trix.signal.array)
+        put('ind2.vi_plus', self.vortex.vi_plus.array)
+        put('ind2.vi_minus', self.vortex.vi_minus.array)
+
+
+reset()
+c = bt.Cerebro()
+c.adddata(day1())
+c.addstrategy(Inds2)
+c.run()
 
 with open(OUT, 'w') as f:
     f.write('\n'.join(lines) + '\n')

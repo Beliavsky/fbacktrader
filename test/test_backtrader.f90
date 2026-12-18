@@ -62,6 +62,7 @@ call scenario_multi()
 call scenario('filler', 8)
 call scenario('margin', 9)
 call stage2()
+call stage3()
 
 call finish_tests()
 
@@ -249,6 +250,36 @@ type is (transactions_an)
    end do
    call check('multi.tx', x, atol=1.0e-9_dp, rtol=1.0e-12_dp)
 end select
+! the tearsheet: PyFolio's returns and positions, and the CSV files
+block
+   integer, allocatable :: days(:)
+   real(kind=dp), allocatable :: rets(:)
+   integer :: u, nl, ios, f
+   character(len=512) :: line
+   character(len=20), parameter :: files(7) = [character(len=20) :: 'metrics.csv', &
+      'monthly_returns.csv', 'drawdowns.csv', 'equity.csv', 'trades.csv', 'transactions.csv', &
+      'positions.csv']
+   call daily_returns(s, days, rets)
+   call check('multi.pf_returns', rets, atol=1.0e-12_dp, rtol=1.0e-10_dp)
+   x = reshape(transpose(reshape([s%hist_pos, s%hist_cash], [size(s%hist_cash), 4])), &
+      [4*size(s%hist_cash)])
+   call check('multi.pf_positions', x, atol=1.0e-9_dp, rtol=1.0e-12_dp)
+   call write_tearsheet_csv(s, 'build', rf=0.02_dp, title='Rebalance')
+   do f = 1, size(files)
+      nl = 0
+      open (newunit=u, file='build/'//trim(files(f)), status='old', action='read', iostat=ios)
+      if (ios == 0) then
+         do
+            read (u, '(a)', iostat=ios) line
+            if (ios /= 0) exit
+            nl = nl + 1
+         end do
+         close (u)
+      end if
+      ! (the rebalancing never closes a trade: trades.csv has its header only)
+      call check_true('tearsheet '//trim(files(f)), nl > merge(0, 1, files(f) == 'trades.csv'))
+   end do
+end block
 end subroutine scenario_multi
 
 subroutine scenario(name, kind)
@@ -423,6 +454,84 @@ block
    call check('replay_d.value', s%hist_value, atol=1.0e-9_dp, rtol=1.0e-12_dp)
 end block
 end subroutine stage2
+
+subroutine stage3()
+type(data_feed) :: m5, m5s, dsplit
+m5 = read_btcsv('data/2006-min-005.txt', timeframe=tf_minutes, compression=5, &
+   sessionend=[17, 30, 0, 0])
+m5%sessionstart = [9, 0, 0, 0]
+call chk_feed('f_ha', heikin_ashi(day1))
+call chk_feed('f_renko', renko(day1, size=20.0_dp))
+call chk_feed('f_renko_auto', renko(day1, hilo=.true.))
+m5s = read_btcsv('data/2006-min-005.txt', timeframe=tf_minutes, compression=5, &
+   sessionend=[16, 0, 0, 0])
+m5s%sessionstart = [10, 0, 0, 0]
+call chk_feed('f_session', session_filter(m5s))
+call chk_feed('f_sfiller', session_filler(m5))
+call chk_feed('f_caldays', calendar_days(day1, 0.0_dp))
+dsplit = read_btcsv('data/2006-day-001.txt', sessionend=[17, 30, 0, 0])
+dsplit%sessionstart = [9, 0, 0, 0]
+call chk_feed('f_split', day_splitter_close(dsplit))
+! more indicators
+block
+   type(line_t) :: a, b, x3, x4
+   c = data_line(day1, 'close')
+   call chk('ind2.dema', bt_dema(c, 10))
+   call chk('ind2.tema', bt_tema(c, 10))
+   call chk('ind2.hma', bt_hma(c, 16))
+   call chk('ind2.zlema', bt_zlema(c, 12))
+   call chk('ind2.kama', bt_kama(c, 10))
+   call chk('ind2.cci', bt_cci(day1))
+   call chk('ind2.wr', bt_williams_r(day1))
+   call chk('ind2.wad', bt_williams_ad(day1))
+   call chk('ind2.uo', bt_ultimate(day1))
+   call chk('ind2.dpo', bt_dpo(c, 20))
+   call chk('ind2.dpo21', bt_dpo(c, 21))
+   call chk('ind2.pctchange', bt_percent_change(c, 10))
+   call chk('ind2.pctrank', bt_percent_rank(c, 20))
+   call chk('ind2.ao', bt_awesome(day1))
+   call chk('ind2.accdec', bt_accdec(day1))
+   call bt_envelope(bt_sma(c, 20), a, b)
+   call chk('ind2.envtop', a)
+   call chk('ind2.envbot', b)
+   call bt_ppo(c, a, b, x3, x4)
+   call chk('ind2.po', a)
+   call chk('ind2.ppo', b)
+   call chk('ind2.ppo_signal', x3)
+   call chk('ind2.ppo_histo', x4)
+   call bt_aroon(day1, a, b, x3)
+   call chk('ind2.aroonup', a)
+   call chk('ind2.aroondown', b)
+   call chk('ind2.aroonosc', x3)
+   call bt_directional(day1, a, b, x3, x4)
+   call chk('ind2.plusdi', a)
+   call chk('ind2.minusdi', b)
+   call chk('ind2.adx', x3)
+   call chk('ind2.adxr', x4)
+   call bt_trix(c, a, b)
+   call chk('ind2.trix', a)
+   call chk('ind2.trix_signal', b)
+   call bt_vortex(day1, a, b)
+   call chk('ind2.vi_plus', a)
+   call chk('ind2.vi_minus', b)
+end block
+! data_filler: a gap of two 5-minute bars filled at the last close
+block
+   type(data_feed) :: g, f
+   real(kind=dp) :: t0
+   t0 = date2num(2006, 1, 2)
+   g = make_data([t0 + 9.0_dp/24, t0 + (9.0_dp + 5.0_dp/60)/24, t0 + (9.0_dp + 20.0_dp/60)/24], &
+      [1.0_dp, 2.0_dp, 3.0_dp], [1.5_dp, 2.5_dp, 3.5_dp], [0.5_dp, 1.5_dp, 2.5_dp], &
+      [1.2_dp, 2.2_dp, 3.2_dp], timeframe=tf_minutes, compression=5)
+   g%v_dt = [date2num(2006, 1, 2, 9, 0, 0, 0), date2num(2006, 1, 2, 9, 5, 0, 0), &
+      date2num(2006, 1, 2, 9, 20, 0, 0)]
+   f = data_filler(g)
+   call check('data_filler.close', f%v_close, expected=[1.2_dp, 2.2_dp, 2.2_dp, 2.2_dp, 3.2_dp])
+   call check('data_filler.dt', f%v_dt, expected=[date2num(2006, 1, 2, 9, 0, 0, 0), &
+      date2num(2006, 1, 2, 9, 5, 0, 0), date2num(2006, 1, 2, 9, 10, 0, 0), &
+      date2num(2006, 1, 2, 9, 15, 0, 0), date2num(2006, 1, 2, 9, 20, 0, 0)])
+end block
+end subroutine stage3
 
 subroutine chk_feed(name, d)
 character(len=*), intent(in) :: name

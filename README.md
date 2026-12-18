@@ -13,6 +13,10 @@ It is a work in progress (see "Status").
   (`replaydata`) builds the larger bars tick by tick. Strategies and the broker see every tick,
   and indicators given as functions (`add_indicator_fn`) are rebuilt on each one. Both can use
   trading calendars with holidays and early closes.
+- **Data filters** (functions from a feed to a feed): Heikin-Ashi bars (`heikin_ashi`), Renko
+  bricks (`renko`), session filtering (`session_filter`), filling missing bars within sessions
+  (`session_filler`, `data_filler`) or calendar days (`calendar_days`), splitting days into an
+  open and a close bar (`day_splitter_close`), and filtering by a test (`data_filter`).
 - **Timers** (`add_timer`): a time of day or the session's start or end, an offset, repeats,
   week days and month days with carry-over, and cheat timers that fire before the broker.
 - **Signal strategies** (`signal_strategy`): trade on signal lines of backtrader's types (long,
@@ -37,10 +41,14 @@ It is a work in progress (see "Status").
   percent of cash).
 - **Indicators** are computed as backtrader computes them, exactly (sums with Python's
   `math.fsum`):
-  - moving averages: SMA, EMA, SMMA, WMA;
-  - RSI, ATR, MACD, Bollinger bands, stochastic, standard deviation, momentum, rate of change;
-  - highest, lowest, crossovers;
-  - and line arithmetic.
+  - moving averages: SMA, EMA, SMMA, WMA, DEMA, TEMA, Hull, zero-lag EMA, Kaufman's adaptive
+    (KAMA), with envelopes;
+  - oscillators: RSI, MACD, the price and percentage price oscillators, stochastics, CCI,
+    Williams %R, the ultimate, awesome and acceleration/deceleration oscillators, TRIX, DPO;
+  - trend: Aroon (up, down and oscillator), directional movement (+DI, −DI, ADX, ADXR), Vortex;
+  - volatility and statistics: ATR, Bollinger bands, standard deviation;
+  - momentum, rate of change, percent change, percent rank, Williams' A/D;
+  - highest, lowest, crossovers, and line arithmetic.
   
   Any array, for example from [ta-lib-fortran](../ta-lib-fortran), can be an indicator too.
 - **Analyzers:**
@@ -53,13 +61,24 @@ It is a work in progress (see "Status").
   - LogReturnsRolling;
   - PyFolio's series.
 
+- **A tearsheet as CSV files** (`write_tearsheet_csv`), in the place of PyFolio's charts:
+  - `metrics.csv`: the quantstats metrics table, with an optional benchmark;
+  - `monthly_returns.csv` and `drawdowns.csv`;
+  - `equity.csv`: cash, value and return after each bar;
+  - `trades.csv`: each closed trade;
+  - `transactions.csv`: each fill;
+  - `positions.csv`: each feed's position value and the cash after each bar.
+
+  The returns and position values are those of backtrader's PyFolio analyzer, and the metrics
+  come from [fquantstats](../fquantstats).
+
 ```
 fpm build
 fpm test
 fpm run --example xsmacross
 ```
 
-It has no dependencies.
+The only dependency is fquantstats, by path; it brings fffn. Both are MIT licensed.
 
 ## Example
 
@@ -114,12 +133,14 @@ call ce%run()
 | an indicator on replayed data | `k = self%add_indicator_fn(builder)`; `builder(strategy, data)` returns its line |
 | `self.add_timer(when=time(10, 30), repeat=timedelta(minutes=30))` | `k = self%add_timer(when=[10, 30], repeat=30.0_dp)`; `notify_timer(timer, when)` |
 | `cerebro.optstrategy(S, fast=[5, 10])` | `call ce%optstrategy(s, [opt_values('fast', [5, 10])], runs)` |
+| `data.addfilter(bt.filters.HeikinAshi)` | `d = heikin_ashi(d)` |
+| PyFolio's tearsheet | `call write_tearsheet_csv(strategy, 'results', benchmark=, rf=)` |
 
 Dates are backtrader's numbers: days since 0001-01-01, plus one (`date2num`, `num2date`).
 
 ## Tests
 
-`fpm test` runs 148 checks against backtrader's own results, written by
+`fpm test` runs 233 checks against backtrader's own results, written by
 `tools/make_reference.py` into `test/reference.txt`. All of them pass. The scenarios:
 
 - an SMA crossover with every analyzer;
@@ -138,7 +159,11 @@ Dates are backtrader's numbers: days since 0001-01-01, plus one (`date2num`, `nu
 - two signal strategies;
 - an optimization over a parameter grid;
 - replay of days into weeks and of minutes into days, with orders and indicators checked on
-  every tick.
+  every tick;
+- the data filters (except `data_filler`, whose backtrader version fails to run in 1.9.78, and
+  which is checked by hand instead);
+- 32 more indicator lines;
+- the tearsheet's returns and positions against backtrader's PyFolio analyzer.
 
 Every order notification, trade, cash and value after each bar matches to rounding error.
 Indicators match exactly.
@@ -153,11 +178,11 @@ Done:
 - the indicators and analyzers above;
 - resampling, replay, timers, trading calendars, signal strategies and optimization.
 
-To come:
+Not yet translated:
 
-- data filters (Heikin-Ashi, Renko, session, filling missing bars);
-- a tearsheet through fquantstats;
-- more of backtrader's indicators (TA-Lib's are available through ta-lib-fortran).
+- some of backtrader's indicators: Ichimoku, parabolic SAR, KST, LRSI, RMI, Hurst, OLS, pivot
+  points and others. TA-Lib's versions of many are available through ta-lib-fortran.
+- `DayStepsFilter`.
 
 Not planned: plotting, live trading and online data sources.
 

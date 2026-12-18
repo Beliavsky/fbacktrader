@@ -92,6 +92,7 @@ type, abstract :: strategy_t
    type(param_t), allocatable :: params(:)
    ! the Broker observer: cash and value after each bar
    real(kind=dp), allocatable :: hist_dt(:), hist_cash(:), hist_value(:)
+   real(kind=dp), allocatable :: hist_pos(:, :)  !< the value of each feed's position (bar, feed)
    integer :: n_trades_made = 0
    logical :: opening = .false.               !< in next_open: indicators not yet advanced
    type(timer_t), allocatable :: timers(:)    !< timers added by the strategy
@@ -976,7 +977,8 @@ end do
 self%minperstatus = huge(1)
 allocate (self%orderspending(0), self%orders_hist(0), self%tradespending(0))
 if (.not. allocated(self%trades)) allocate (self%trades(0))
-allocate (self%hist_dt(0), self%hist_cash(0), self%hist_value(0))
+allocate (self%hist_dt(0), self%hist_cash(0), self%hist_value(0), &
+   self%hist_pos(0, size(self%datas)))
 if (.not. allocated(self%sizer)) allocate (self%sizer, source=fixed_size())
 call self%start()
 end subroutine strategy_run_start
@@ -1049,6 +1051,7 @@ if (size == 0) return
 tr%commission = tr%commission + commission
 oldsize = tr%size
 tr%size = tr%size + size
+if (abs(tr%size) > abs(tr%peak_size)) tr%peak_size = tr%size
 tr%justopened = oldsize == 0 .and. size /= 0
 if (tr%justopened) then
    tr%baropen = self%datas(d)%len()
@@ -1158,6 +1161,17 @@ end do
 self%hist_dt = [self%hist_dt, dt0]
 self%hist_cash = [self%hist_cash, self%broker%cash]
 self%hist_value = [self%hist_value, self%broker%get_value()]
+block
+   real(kind=dp), allocatable :: tmp(:, :)
+   integer :: d, n
+   n = size(self%hist_pos, 1)
+   allocate (tmp(n + 1, size(self%datas)))
+   tmp(1:n, :) = self%hist_pos
+   do d = 1, size(self%datas)
+      tmp(n + 1, d) = self%broker%position_value(d)
+   end do
+   call move_alloc(tmp, self%hist_pos)
+end block
 ! clear
 self%orders_hist = [self%orders_hist, self%orderspending]
 deallocate (self%orderspending, self%tradespending)

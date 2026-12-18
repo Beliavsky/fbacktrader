@@ -10,6 +10,8 @@ use bt_strategy
 use bt_analyzers
 use bt_resample
 use bt_signal
+use bt_filters
+use bt_tearsheet
 use bt_cerebro
 implicit none
 public
